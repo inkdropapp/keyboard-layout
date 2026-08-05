@@ -53,6 +53,19 @@ subscription.dispose(); // to unsubscribe later
 
 > **Note:** this release does not emit live layout-change events — `observeCurrentKeyboardLayout` fires once with the current layout, but the callbacks are not invoked again when the layout later changes. (The native change-notification path was removed during the Node-API port; call `getCurrentKeyboardLayout()` when you need a fresh value.)
 
+## When no keyboard layout is available
+
+The native layout source is opened lazily, on the first call — importing this module never touches the windowing system. On Linux/FreeBSD the backend needs an X display, so on a Wayland session without XWayland (or in a headless container) there is nothing to read. That is a supported state rather than an error: the methods degrade instead of throwing, and a one-time `process` warning is emitted so the degradation is visible.
+
+| Method | Value when no layout source is available |
+| --- | --- |
+| `getCurrentKeymap()` | `{}` |
+| `getCurrentKeyboardLayout()` | `'us'` |
+| `getCurrentKeyboardLanguage()` | `'us'` |
+| `getInstalledKeyboardLanguages()` | `[]` |
+
+Callers should treat an empty keymap as "use your own fallback table" — the same contract VS Code's `native-keymap` has. An importer that crashed on a missing X display would otherwise take down the whole renderer over a keyboard-layout detail.
+
 ## Development
 
 ```sh
