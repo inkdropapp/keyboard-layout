@@ -7,15 +7,29 @@
 #include <cctype>
 #include <string>
 
+// Xlib requests that wait for a reply also move events into Xlib's queue, which the poll handle never reports.
+struct KeyboardLayoutManager::XEventWatcher {
+  uv_poll_t connectionPoll;
+  uv_check_t queueCheck;
+  int openHandleCount;
+  KeyboardLayoutManager* manager;
+};
+
 KeyboardLayoutManager::KeyboardLayoutManager(const Napi::CallbackInfo& info)
-  : Napi::ObjectWrap<KeyboardLayoutManager>(info), xInputContext{nullptr}, xInputMethod{nullptr} {
-  Napi::Env env = info.Env();
+  : Napi::ObjectWrap<KeyboardLayoutManager>(info), env(info.Env()), xInputContext{nullptr}, xInputMethod{nullptr} {
+  if (!info[0].IsFunction()) {
+    xDisplay = nullptr;
+    Napi::TypeError::New(env, "A layout change callback is required.").ThrowAsJavaScriptException();
+    return;
+  }
 
   xDisplay = XOpenDisplay("");
   if (!xDisplay) {
     Napi::Error::New(env, "Could not connect to X display.").ThrowAsJavaScriptException();
     return;
   }
+
+  StartObservingLayoutChanges(info[0].As<Napi::Function>());
 
   xInputMethod = XOpenIM(xDisplay, 0, 0, 0);
   if (!xInputMethod) {
@@ -52,7 +66,108 @@ KeyboardLayoutManager::KeyboardLayoutManager(const Napi::CallbackInfo& info)
   }
 }
 
+void KeyboardLayoutManager::StartObservingLayoutChanges(Napi::Function callback) {
+  int xkbOpcode, xkbError;
+  int xkbMajorVersion = XkbMajorVersion;
+  int xkbMinorVersion = XkbMinorVersion;
+  if (!XkbQueryExtension(xDisplay, &xkbOpcode, &xkbEventType, &xkbError, &xkbMajorVersion, &xkbMinorVersion)) {
+    return;
+  }
+
+  uv_loop_t* loop = nullptr;
+  if (napi_get_uv_event_loop(env, &loop) != napi_ok) {
+    return;
+  }
+
+  const unsigned long keyboardReplacedEvents = XkbNewKeyboardNotifyMask | XkbMapNotifyMask;
+  XkbSelectEvents(xDisplay, XkbUseCoreKbd, keyboardReplacedEvents, keyboardReplacedEvents);
+  XkbSelectEventDetails(xDisplay, XkbUseCoreKbd, XkbStateNotify, XkbGroupStateMask, XkbGroupStateMask);
+  XFlush(xDisplay);
+
+  layoutChangedCallback = Napi::ThreadSafeFunction::New(env, callback, "keyboard-layout:did-change", 1, 1);
+  layoutChangedCallback.Unref(env);
+
+  xEventWatcher = new XEventWatcher;
+  xEventWatcher->manager = this;
+  xEventWatcher->openHandleCount = 2;
+
+  uv_poll_init(loop, &xEventWatcher->connectionPoll, ConnectionNumber(xDisplay));
+  xEventWatcher->connectionPoll.data = xEventWatcher;
+  uv_poll_start(&xEventWatcher->connectionPoll, UV_READABLE | UV_DISCONNECT, OnXConnectionReadable);
+  uv_unref(reinterpret_cast<uv_handle_t*>(&xEventWatcher->connectionPoll));
+
+  uv_check_init(loop, &xEventWatcher->queueCheck);
+  xEventWatcher->queueCheck.data = xEventWatcher;
+  uv_check_start(&xEventWatcher->queueCheck, OnEventLoopChecked);
+  uv_unref(reinterpret_cast<uv_handle_t*>(&xEventWatcher->queueCheck));
+
+  isObservingLayoutChanges = true;
+  napi_add_env_cleanup_hook(env, OnEnvironmentCleanup, this);
+}
+
+void KeyboardLayoutManager::OnXConnectionReadable(uv_poll_t* connectionPoll, int status, int events) {
+  KeyboardLayoutManager* manager = static_cast<XEventWatcher*>(connectionPoll->data)->manager;
+  // Reading from a lost connection makes Xlib exit the process.
+  if (status < 0 || (events & UV_DISCONNECT)) {
+    napi_remove_env_cleanup_hook(manager->env, OnEnvironmentCleanup, manager);
+    manager->StopObservingLayoutChanges();
+    return;
+  }
+  manager->DispatchXEvents(QueuedAfterReading);
+}
+
+void KeyboardLayoutManager::OnEventLoopChecked(uv_check_t* queueCheck) {
+  static_cast<XEventWatcher*>(queueCheck->data)->manager->DispatchXEvents(QueuedAlready);
+}
+
+void KeyboardLayoutManager::DispatchXEvents(int queueMode) {
+  bool hasKeyboardChanged = false;
+  while (XEventsQueued(xDisplay, queueMode) > 0) {
+    XEvent event;
+    XNextEvent(xDisplay, &event);
+    if (XFilterEvent(&event, None)) {
+      continue;
+    }
+    if (event.type == xkbEventType) {
+      hasKeyboardChanged = true;
+    }
+  }
+
+  if (hasKeyboardChanged) {
+    layoutChangedCallback.NonBlockingCall();
+  }
+}
+
+void KeyboardLayoutManager::OnWatcherHandleClosed(uv_handle_t* handle) {
+  XEventWatcher* watcher = static_cast<XEventWatcher*>(handle->data);
+  watcher->openHandleCount -= 1;
+  if (watcher->openHandleCount == 0) {
+    delete watcher;
+  }
+}
+
+void KeyboardLayoutManager::OnEnvironmentCleanup(void* manager) {
+  static_cast<KeyboardLayoutManager*>(manager)->StopObservingLayoutChanges();
+}
+
+void KeyboardLayoutManager::StopObservingLayoutChanges() {
+  if (!isObservingLayoutChanges) {
+    return;
+  }
+  isObservingLayoutChanges = false;
+
+  uv_close(reinterpret_cast<uv_handle_t*>(&xEventWatcher->connectionPoll), OnWatcherHandleClosed);
+  uv_close(reinterpret_cast<uv_handle_t*>(&xEventWatcher->queueCheck), OnWatcherHandleClosed);
+  xEventWatcher = nullptr;
+  layoutChangedCallback.Release();
+}
+
 KeyboardLayoutManager::~KeyboardLayoutManager() {
+  if (isObservingLayoutChanges) {
+    napi_remove_env_cleanup_hook(env, OnEnvironmentCleanup, this);
+    StopObservingLayoutChanges();
+  }
+
   if (xInputContext) {
     XDestroyIC(xInputContext);
   }

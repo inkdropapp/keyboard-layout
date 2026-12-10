@@ -6,15 +6,140 @@
 #include <vector>
 #include <string>
 #include <cctype>
+#include <mutex>
+#include <pthread.h>
 
-KeyboardLayoutManager::KeyboardLayoutManager(const Napi::CallbackInfo& info)
-  : Napi::ObjectWrap<KeyboardLayoutManager>(info) {
-  // The keyboard-layout-change notification path (CFNotificationCenter +
-  // uv_async observer) is intentionally not implemented. The constructor's
-  // callback argument is accepted but ignored. See TASK.md.
+// Shared between the JS thread and the main thread, which differ when the addon is loaded in a worker.
+struct LayoutChangeNotifier {
+  std::mutex mutex;
+  Napi::ThreadSafeFunction callback;
+  bool isStopped = false;
+
+  void Notify() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!isStopped) {
+      callback.NonBlockingCall();
+    }
+  }
+
+  void Stop() {
+    std::lock_guard<std::mutex> lock(mutex);
+    isStopped = true;
+    callback.Release();
+  }
+};
+
+namespace {
+
+const uint64_t kMainRunLoopPumpIntervalMs = 250;
+
+void OnSelectedInputSourceChanged(CFNotificationCenterRef center, void* observer, CFNotificationName name, const void* object, CFDictionaryRef userInfo) {
+  static_cast<LayoutChangeNotifier*>(observer)->Notify();
 }
 
-KeyboardLayoutManager::~KeyboardLayoutManager() {}
+bool IsMainRunLoopRunning() {
+  CFRunLoopMode currentMode = CFRunLoopCopyCurrentMode(CFRunLoopGetMain());
+  if (!currentMode) {
+    return false;
+  }
+  CFRelease(currentMode);
+  return true;
+}
+
+void CloseMainRunLoopPump(uv_timer_t** pump) {
+  if (!*pump) {
+    return;
+  }
+  uv_close(reinterpret_cast<uv_handle_t*>(*pump), [](uv_handle_t* handle) {
+    delete reinterpret_cast<uv_timer_t*>(handle);
+  });
+  *pump = nullptr;
+}
+
+// The notification and the TIS state arrive only through the main thread's run loop, which plain Node never runs.
+void PumpMainRunLoopUnlessHostRunsIt(uv_timer_t* pump) {
+  if (IsMainRunLoopRunning()) {
+    CloseMainRunLoopPump(static_cast<uv_timer_t**>(pump->data));
+    return;
+  }
+  while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) == kCFRunLoopRunHandledSource) {}
+}
+
+}  // namespace
+
+KeyboardLayoutManager::KeyboardLayoutManager(const Napi::CallbackInfo& info)
+  : Napi::ObjectWrap<KeyboardLayoutManager>(info), env(info.Env()) {
+  if (!info[0].IsFunction()) {
+    Napi::TypeError::New(env, "A layout change callback is required.").ThrowAsJavaScriptException();
+    return;
+  }
+
+  layoutChangeNotifier = new LayoutChangeNotifier;
+  layoutChangeNotifier->callback = Napi::ThreadSafeFunction::New(
+      env, info[0].As<Napi::Function>(), "keyboard-layout:did-change", 1, 1);
+  layoutChangeNotifier->callback.Unref(env);
+
+  CFNotificationCenterAddObserver(
+      CFNotificationCenterGetDistributedCenter(),
+      layoutChangeNotifier,
+      OnSelectedInputSourceChanged,
+      kTISNotifySelectedKeyboardInputSourceChanged,
+      NULL,
+      CFNotificationSuspensionBehaviorDeliverImmediately);
+  isObservingLayoutChanges = true;
+
+  if (pthread_main_np()) {
+    StartPumpingMainRunLoop();
+  }
+
+  napi_add_env_cleanup_hook(env, OnEnvironmentCleanup, this);
+}
+
+KeyboardLayoutManager::~KeyboardLayoutManager() {
+  if (isObservingLayoutChanges) {
+    napi_remove_env_cleanup_hook(env, OnEnvironmentCleanup, this);
+    StopObservingLayoutChanges();
+  }
+}
+
+void KeyboardLayoutManager::OnEnvironmentCleanup(void* manager) {
+  static_cast<KeyboardLayoutManager*>(manager)->StopObservingLayoutChanges();
+}
+
+void KeyboardLayoutManager::StartPumpingMainRunLoop() {
+  uv_loop_t* loop = nullptr;
+  if (napi_get_uv_event_loop(env, &loop) != napi_ok) {
+    return;
+  }
+
+  mainRunLoopPump = new uv_timer_t;
+  mainRunLoopPump->data = &mainRunLoopPump;
+  uv_timer_init(loop, mainRunLoopPump);
+  uv_timer_start(mainRunLoopPump, PumpMainRunLoopUnlessHostRunsIt, kMainRunLoopPumpIntervalMs, kMainRunLoopPumpIntervalMs);
+  uv_unref(reinterpret_cast<uv_handle_t*>(mainRunLoopPump));
+}
+
+void KeyboardLayoutManager::StopObservingLayoutChanges() {
+  if (!isObservingLayoutChanges) {
+    return;
+  }
+  isObservingLayoutChanges = false;
+
+  CFNotificationCenterRemoveObserver(
+      CFNotificationCenterGetDistributedCenter(),
+      layoutChangeNotifier,
+      kTISNotifySelectedKeyboardInputSourceChanged,
+      NULL);
+  CloseMainRunLoopPump(&mainRunLoopPump);
+  layoutChangeNotifier->Stop();
+
+  // A notification already being delivered on the main thread still holds the notifier.
+  LayoutChangeNotifier* stoppedNotifier = layoutChangeNotifier;
+  layoutChangeNotifier = nullptr;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    delete stoppedNotifier;
+  });
+}
 
 Napi::Value KeyboardLayoutManager::GetInstalledKeyboardLanguages(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
