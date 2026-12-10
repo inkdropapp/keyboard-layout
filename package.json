@@ -1,7 +1,7 @@
 {
   "name": "inkdrop-keyboard-layout",
   "version": "3.0.2",
-  "description": "Read and observe the current keyboard layout on OS X.",
+  "description": "Read and observe the current keyboard layout on macOS, Windows, and Linux/FreeBSD.",
   "main": "./lib/keyboard-layout",
   "scripts": {
     "install": "node-gyp-build",

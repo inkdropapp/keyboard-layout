@@ -51,7 +51,32 @@ const subscription = KeyboardLayout.observeCurrentKeyboardLayout((layout) =>
 subscription.dispose(); // to unsubscribe later
 ```
 
-> **Note:** this release does not emit live layout-change events — `observeCurrentKeyboardLayout` fires once with the current layout, but the callbacks are not invoked again when the layout later changes. (The native change-notification path was removed during the Node-API port; call `getCurrentKeyboardLayout()` when you need a fresh value.)
+### Layout change events
+
+`onDidChangeCurrentKeyboardLayout(callback)` calls back with the new layout identifier each time the user switches the operating system's keyboard layout. Inside the callback, `getCurrentKeyboardLayout()` and `getCurrentKeymap()` already return the new layout's values.
+
+```js
+const KeyboardLayout = require("inkdrop-keyboard-layout");
+KeyboardLayout.onDidChangeCurrentKeyboardLayout((layout) => {
+  console.log(layout, KeyboardLayout.getCurrentKeymap());
+});
+```
+
+- The callback runs on the JS thread, once per change: repeated reports of the same layout are dropped.
+- Observation starts with the first subscription (or the first call to any other method) and does not keep the process alive.
+- When no keyboard layout is available (see below), the callback is never called.
+
+How a change is detected depends on the platform:
+
+| Platform | Detection | Delay |
+| --- | --- | --- |
+| macOS | The `kTISNotifySelectedKeyboardInputSourceChanged` notification. macOS delivers it through the main thread's run loop. Electron runs that loop; in a plain Node process the module runs it itself every 250 ms. | None under Electron, up to 250 ms in plain Node |
+| Linux/FreeBSD | XKB events on the module's X connection: a new keyboard description (`setxkbmap`) or a switch of the active layout group. | None |
+| Windows | A timer compares the layout identifier once a second. | Up to 1 s |
+
+On macOS, switching to an input method (for example Japanese) changes the layout identifier, so it fires the event too.
+
+On Windows, every method reads the layout of the thread that calls it, and never changes it. Call the module from the thread that owns your windows (Electron's main process) to get the layout the user types with in your app. This matters when "Let me use a different input method for each app window" is turned on, because each app then has its own layout.
 
 ## When no keyboard layout is available
 
@@ -68,11 +93,15 @@ Callers should treat an empty keymap as "use your own fallback table" — the sa
 
 ## Development
 
+This repository uses [pnpm](https://pnpm.io/) and the Node.js version in `.nvmrc`.
+
 ```sh
-npm install        # install deps and build the addon
-npm test           # run the jest specs
-npm run rebuild    # rebuild the native addon after editing C++ in src/
+pnpm install       # install deps and build the addon
+pnpm test          # run the jest specs
+pnpm run rebuild   # rebuild the native addon after editing C++ in src/
 ```
+
+On Linux the specs need an X display; without one, run them with `xvfb-run --auto-servernum pnpm test`.
 
 ## Releasing
 
@@ -93,10 +122,12 @@ Prebuilt binaries are built in CI and shipped **inside the npm package** — the
    | Linux   | x64, arm64    |
    | Windows | x64, arm64    |
 
+   The Linux prebuilds are built on Ubuntu 24.04, not on the newest image, so that they load on distributions with an older glibc. The [`CI` workflow](.github/workflows/ci.yml) runs the specs on the newest images.
+
 3. Download those binaries into `prebuilds/` (requires the [GitHub CLI](https://cli.github.com/), authenticated via `gh auth login`):
 
    ```sh
-   npm run fetch-prebuilds
+   pnpm fetch-prebuilds
    ```
 
 4. Publish to npm (prompts for your 2FA one-time password):

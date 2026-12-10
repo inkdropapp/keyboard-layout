@@ -13,7 +13,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - ubuntu-24.04-arm
+          - ubuntu-26.04-arm
           - macos-latest
           - windows-2025-vs2026
           - windows-11-arm
@@ -22,10 +22,10 @@ jobs:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
         with:
-          version: 11
+          version: 12
       - uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
       - name: Install X11 libraries (Linux only)
         if: runner.os == 'Linux'
