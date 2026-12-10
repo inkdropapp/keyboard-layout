@@ -29,13 +29,8 @@ std::string ToUTF8(const std::wstring& string) {
   return ret;
 }
 
-HKL GetForegroundWindowHKL() {
-  DWORD dwThreadId = 0;
-  HWND hWnd = GetForegroundWindow();
-  if (hWnd != NULL) {
-    dwThreadId = GetWindowThreadProcessId(hWnd, NULL);
-  }
-  return GetKeyboardLayout(dwThreadId);
+HKL GetCallingThreadHKL() {
+  return GetKeyboardLayout(0);
 }
 
 KeyboardLayoutManager::KeyboardLayoutManager(const Napi::CallbackInfo& info)
@@ -46,7 +41,6 @@ KeyboardLayoutManager::~KeyboardLayoutManager() {}
 Napi::Value KeyboardLayoutManager::GetCurrentKeyboardLayout(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
 
-  ActivateKeyboardLayout(GetForegroundWindowHKL(), 0);
   char layoutName[KL_NAMELENGTH];
   if (::GetKeyboardLayoutName(layoutName))
     return Napi::String::New(env, layoutName);
@@ -57,7 +51,7 @@ Napi::Value KeyboardLayoutManager::GetCurrentKeyboardLayout(const Napi::Callback
 Napi::Value KeyboardLayoutManager::GetCurrentKeyboardLanguage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
 
-  HKL layout = GetForegroundWindowHKL();
+  HKL layout = GetCallingThreadHKL();
 
   wchar_t buf[LOCALE_NAME_MAX_LENGTH];
   std::wstring wstr;
@@ -144,7 +138,7 @@ Napi::Value CharacterForNativeCode(Napi::Env env, HKL keyboardLayout, UINT keyCo
 Napi::Value KeyboardLayoutManager::GetCurrentKeymap(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   BYTE keyboardState[256];
-  HKL keyboardLayout = GetForegroundWindowHKL();
+  HKL keyboardLayout = GetCallingThreadHKL();
 
   Napi::Object result = Napi::Object::New(env);
 
